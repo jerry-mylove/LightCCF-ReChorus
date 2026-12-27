@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.pkl
+model/
+log/
+results/raw/
+results/histories/
+results/_*
+.vscode/
+.idea/
+.ipynb_checkpoints/
+.DS_Store
