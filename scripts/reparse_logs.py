@@ -21,8 +21,11 @@ import run_experiments as rx  # noqa: E402
 
 
 def incomplete(row):
+	""" a row without the final result, or one written by the log parser of an older version of the driver (it missed
+		the epochs with a negative loss, so the best epoch lies beyond the number of epochs it counted) """
 	try:
-		return row.get('status') != 'ok' or int(float(row.get('n_epochs') or 0)) == 0
+		best, n = float(row.get('best_epoch') or 0), int(float(row.get('n_epochs') or 0))
+		return row.get('status') != 'ok' or n == 0 or best > n
 	except ValueError:
 		return True
 
@@ -35,7 +38,8 @@ def main():
 		known.update(rx.load_rows(path))
 	if '--all' in sys.argv:  # finished logs without a row (the experiment groups with their selected configurations)
 		args = argparse.Namespace(lightccf={}, lgcn={}, directau={}, simgcl={}, seeds={}, epoch_cap=0)
-		rows = dict()
+		imported_path = os.path.join(rx.RESULTS, 'runs_imported.csv')
+		rows = rx.load_rows(imported_path)  # keep the rows imported by earlier calls
 		for spec in sum(rx.build_groups(args).values(), []):
 			run_id = spec['id']
 			log = os.path.join(rx.RESULTS, 'raw', run_id + '.log')
@@ -47,8 +51,10 @@ def main():
 			if not res or int(res.get('n_epochs') or 0) == 0:
 				continue
 			args_ = spec['args']
+			# the wall time is reconstructed from the epochs (loading the data and the final test are not included)
 			row = dict(id=run_id, group=spec['group'], dataset=spec['dataset'], model=spec['model'], tag=spec['tag'],
-					   seed=spec['seed'], status='ok', args=' '.join(args_), wall_s='', cpu='',
+					   seed=spec['seed'], status='ok', args=' '.join(args_), cpu='',
+					   wall_s=round(sum(history['train_s']) + sum(history['eval_s']), 1),
 					   batch_size=args_[args_.index('--batch_size') + 1] if '--batch_size' in args_ else '')
 			row.update(res)
 			rows[run_id] = row
@@ -58,7 +64,7 @@ def main():
 				run_id, res['n_epochs'], res['best_epoch'], res['test_full_NDCG@5']))
 			fixed += 1
 		if rows:
-			rx.save_rows(os.path.join(rx.RESULTS, 'runs_imported.csv'), rows)
+			rx.save_rows(imported_path, rows)
 	for path in sorted(glob.glob(os.path.join(rx.RESULTS, 'runs_*.csv'))):
 		rows = rx.load_rows(path)
 		changed = False

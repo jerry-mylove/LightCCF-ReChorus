@@ -12,6 +12,7 @@ import os
 import sys
 import glob
 import json
+import socket
 import argparse
 import numpy as np
 import pandas as pd
@@ -24,9 +25,15 @@ ROOT, RESULTS = rx.ROOT, rx.RESULTS
 DATASETS = ['Grocery', 'ML-1M']
 BASELINES = ['BPRMF', 'BUIR', 'DirectAU', 'LightGCN', 'SimGCL']
 METRICS = ['NDCG@5', 'NDCG@10', 'NDCG@20', 'HR@5', 'HR@10', 'HR@20']
-# HR@5 and NDCG@5 of the framework's own demo (docs/demo_scripts_results/Topk_Amazon.sh, sampled candidates, 1 seed)
-PUBLISHED = {'BPRMF': (0.3549, 0.2486), 'LightGCN': (0.3705, 0.2564), 'BUIR': (0.3701, 0.2567), 'DirectAU': (0.3911, 0.2779)}
+# HR@5 and NDCG@5 that the framework itself reports under its own protocol (99 sampled candidates per case): on Grocery
+# the demo results of ReChorus 2.0 (docs/demo_scripts_results/README.md), on ML-1M Table 4 of the ReChorus paper
+# (软件学报, 2022, 33(4)), which has neither LightGCN nor DirectAU
+PUBLISHED = {
+	'Grocery': {'BPRMF': (0.3549, 0.2486), 'LightGCN': (0.3705, 0.2564), 'BUIR': (0.3701, 0.2567), 'DirectAU': (0.3911, 0.2779)},
+	'ML-1M': {'BPRMF': (0.5103, 0.3544), 'BUIR': (0.4429, 0.3001)},
+}
 DEFAULT_ARGS = argparse.Namespace(lightccf={}, lgcn={}, directau={}, simgcl={}, seeds={}, epoch_cap=0)
+LOCAL_HOST = socket.gethostname()  # the machine of the efficiency measurements; rows without a host ran here as well
 
 
 def load_runs():
@@ -59,12 +66,69 @@ def lightccf_tag(ds):
 	return 'b%s_t%s_a%s' % (batch, tau, rx.number(alpha))
 
 
+def simgcl_tags(ds):
+	""" the tags a SimGCL run of the main comparison can carry on a dataset: on ML-1M the learning rate comes from the
+		finished probes of tune_simgcl_ML-1M when the run starts (resolve_simgcl_ml1m), so every candidate is accepted """
+	if ds != 'ML-1M':
+		return [rx.main_baseline(ds, 'SimGCL', DEFAULT_ARGS)[0]]
+	tags = []
+	for batch, layers, cl_weight, lr in rx.TUNE['simgcl_ml1m'] + [rx.SIMGCL_MAIN[ds]]:
+		tag = rx.simgcl_tag(batch, layers, cl_weight, lr)
+		if tag not in tags:
+			tags.append(tag)
+	return tags
+
+
 def selection(df, ds, model):
-	""" rows of the main comparison for one model on one dataset (the configuration stored in run_experiments.py) """
+	""" rows of the main comparison for one model on one dataset: the configuration that actually ran when there are
+		finished runs (one tag per model and dataset), otherwise the planned one; empty when nothing of it ran """
 	if model == 'LightCCF':
-		return (df['group'] == 'main_lightccf') & (df['dataset'] == ds) & (df['tag'] == lightccf_tag(ds))
-	tag = rx.main_baseline(ds, model, DEFAULT_ARGS)[0]
-	return (df['group'] == 'main_base_' + ds) & (df['dataset'] == ds) & (df['model'] == model) & (df['tag'] == tag)
+		frame = df[(df['group'] == 'main_lightccf') & (df['dataset'] == ds) & (df['tag'] == lightccf_tag(ds))]
+	else:
+		planned = simgcl_tags(ds) if model == 'SimGCL' else [rx.main_baseline(ds, model, DEFAULT_ARGS)[0]]
+		frame = df[(df['group'] == 'main_base_' + ds) & (df['dataset'] == ds) & (df['model'] == model)]
+		used = frame[frame['tag'].isin(planned)]
+		frame = frame[frame['tag'].isin(list(used['tag'].unique()))] if len(used) else frame.iloc[:0]
+	return frame
+
+
+def protocol_selection(df, ds, model):
+	""" rows of a model on a dataset under the framework's own protocol (validate_<ds> or protocol_<ds>: 99 sampled
+		candidates per case, the sampled dev metric selects the model), with the configuration of the main comparison
+		(the tags there carry the suffix _samp) """
+	used = selection(df, ds, model)
+	tags = list(used['tag'].unique()) if len(used) else None
+	frame = df[df['group'].isin(['validate_' + ds, 'protocol_' + ds]) & (df['dataset'] == ds) & (df['model'] == model)]
+	return frame[frame['tag'].str.replace('_samp$', '', regex=True).isin(tags)] if tags else frame
+
+
+def main_members(df, ds, protocol):
+	""" [(model, rows)] of the main comparison on a dataset under a protocol """
+	if protocol == 'samp':  # the framework's own protocol selects the model by its sampled dev metric
+		found = [(m, protocol_selection(df, ds, m)) for m in BASELINES + ['LightCCF']]
+	else:
+		found = [(m, selection(df, ds, m)) for m in BASELINES + ['LightCCF']]
+	return [(m, f) for m, f in found if len(f)]
+
+
+def local_cpu(frame):
+	""" the rows that ran on the processor of this machine (the others carry another host or a GPU) """
+	host = frame['host'] if 'host' in frame else pd.Series(None, index=frame.index, dtype=object)
+	device = frame['device'] if 'device' in frame else pd.Series(None, index=frame.index, dtype=object)
+	unknown = lambda s: s.isna() | (s.astype(str) == '')  # noqa: E731  (rows written before the columns existed)
+	return frame[(unknown(host) | (host == LOCAL_HOST)) & (unknown(device) | (device == 'cpu'))]
+
+
+def validate_table(df, ds):
+	""" the framework's protocol against the numbers the framework itself reports (None without finished runs) """
+	rows = list()
+	for model, (hr, ndcg) in PUBLISHED[ds].items():
+		f = protocol_selection(df, ds, model)
+		if len(f):
+			rows.append(dict(model=model, n=len(f), HR5=f['test_samp_HR@5'].mean(), HR5_std=f['test_samp_HR@5'].std(),
+							  HR5_published=hr, NDCG5=f['test_samp_NDCG@5'].mean(), NDCG5_std=f['test_samp_NDCG@5'].std(),
+							  NDCG5_published=ndcg))
+	return pd.DataFrame(rows).set_index('model') if rows else None
 
 
 def aggregate(frame, protocol, metrics=METRICS):
@@ -118,46 +182,38 @@ def main():
 	# ---------------- main comparison ----------------
 	for ds in DATASETS:
 		for protocol in ('full', 'samp'):
-			members = [(m, df[selection(df, ds, m)]) for m in BASELINES + ['LightCCF']]
-			members = [(m, f) for m, f in members if len(f)]
-			if not members:
+			parts = dict(main_members(df, ds, protocol))
+			if not parts:
 				continue
-			t = table(dict(members), protocol)
+			t = table(parts, protocol)
 			t.to_csv(os.path.join(RESULTS, 'table_main_%s_%s.csv' % (ds, protocol)), encoding='utf-8-sig')
-			out.append('\n## 主对比：%s，%s\n' % (ds, '全量排序' if protocol == 'full' else '99 个采样负样本'))
+			out.append('\n## 主对比：%s，%s\n' % (ds, '全量排序' if protocol == 'full' else 'ReChorus 原生协议：99 个采样负样本，按采样 dev 指标选模型'))
 			out.append(show(t, METRICS))
 			if 'LightCCF' in t.index and len(t.index) > 1:
-				ours = df[selection(df, ds, 'LightCCF')]
 				for metric in METRICS:
 					base = t.drop(index='LightCCF')[metric]
 					out.append('- %s：LightCCF %.4f，最强基线 %s %.4f，相对变化 %+.1f%%' % (
 						metric, t.loc['LightCCF', metric], base.idxmax(), base.max(), (t.loc['LightCCF', metric] / base.max() - 1) * 100))
 				tests = list()
 				for m in t.index.drop('LightCCF'):
-					p, diff = paired_p(ours, df[selection(df, ds, m)], 'test_%s_NDCG@20' % protocol)
+					p, diff = paired_p(parts['LightCCF'], parts[m], 'test_%s_NDCG@20' % protocol)
 					if not np.isnan(p):
 						tests.append('%s（逐种子差值 %s，p=%.3f）' % (m, ', '.join('%+.4f' % d for d in diff), p))
 				if tests:
 					out.append('- 配对 t 检验（NDCG@20，相同随机种子）：' + '；'.join(tests))
 
-	# ---------------- validation of the pipeline ----------------
-	val = df[df['group'] == 'validate_Grocery']
-	if len(val):
-		rows = list()
-		for model, (hr, ndcg) in PUBLISHED.items():
-			f = val[val['model'] == model]
-			if len(f):
-				rows.append(dict(model=model, n=len(f), HR5=f['test_samp_HR@5'].mean(), HR5_std=f['test_samp_HR@5'].std(),
-								  HR5_published=hr, NDCG5=f['test_samp_NDCG@5'].mean(), NDCG5_std=f['test_samp_NDCG@5'].std(),
-								  NDCG5_published=ndcg))
-		t = pd.DataFrame(rows).set_index('model')
-		t.to_csv(os.path.join(RESULTS, 'table_validate.csv'), encoding='utf-8-sig')
-		out.append('\n## 流水线验证：Grocery，ReChorus 默认协议（采样候选、按采样 dev 指标选模型）\n')
-		out.append('| 模型 | HR@5（本文） | HR@5（框架文档） | NDCG@5（本文） | NDCG@5（框架文档） |')
-		out.append('|---|---|---|---|---|')
+	# ---------------- the framework's own protocol against the numbers the framework reports ----------------
+	for ds in DATASETS:
+		t = validate_table(df, ds)
+		if t is None:
+			continue
+		t.to_csv(os.path.join(RESULTS, 'table_validate_%s.csv' % ds), encoding='utf-8-sig')
+		out.append('\n## 流水线验证：%s，ReChorus 原生协议（采样候选、按采样 dev 指标选模型）\n' % ds)
+		out.append('| 模型 | 种子数 | HR@5（本文） | HR@5（框架报告） | NDCG@5（本文） | NDCG@5（框架报告） |')
+		out.append('|---|---|---|---|---|---|')
 		for name, r in t.iterrows():
-			out.append('| %s | %.4f ± %.4f | %.4f | %.4f ± %.4f | %.4f |' % (
-				name, r.HR5, r.HR5_std, r.HR5_published, r.NDCG5, r.NDCG5_std, r.NDCG5_published))
+			out.append('| %s | %d | %.4f ± %.4f | %.4f | %.4f ± %.4f | %.4f |' % (
+				name, r.n, r.HR5, r.HR5_std, r.HR5_published, r.NDCG5, r.NDCG5_std, r.NDCG5_published))
 
 	# ---------------- tuning ----------------
 	def tune_table(title, frame, keys, name):
@@ -192,7 +248,7 @@ def main():
 	# ---------------- ablations and extensions ----------------
 	for protocol in ('full',):
 		for ds in DATASETS:
-			main_runs = df[selection(df, ds, 'LightCCF')]
+			main_runs = selection(df, ds, 'LightCCF')
 			if not len(main_runs):
 				continue
 			abl = df[(df['group'] == 'ablation_mode_' + ds)]
@@ -225,7 +281,7 @@ def main():
 	rows = list()
 	for ds in DATASETS:
 		for model in BASELINES + ['LightCCF']:
-			f = df[selection(df, ds, model)]
+			f = selection(df, ds, model)
 			if len(f):
 				rows.append(dict(dataset=ds, model=model, seeds=len(f), batch_size=f['batch_size'].iloc[0],
 								  best_epoch=f['best_epoch'].median(), n_epochs=f['n_epochs'].median()))
@@ -244,18 +300,30 @@ def main():
 def export_report_json(df):
 	""" everything the text of the report quotes, in one json file (NaN becomes null) """
 	def records(t):
-		return {str(name): {k: (None if pd.isna(v) else round(float(v), 6) if isinstance(v, (float, np.floating)) else v)
-							 for k, v in row.items()} for name, row in t.iterrows()}
+		def one(v):
+			if pd.isna(v):
+				return None
+			if isinstance(v, (float, np.floating)):
+				return round(float(v), 6)
+			return int(v) if isinstance(v, (int, np.integer)) else v  # numpy numbers have no json form
+
+		return {str(name): {k: one(v) for k, v in row.items()} for name, row in t.iterrows()}
 
 	data = dict(runs=int(len(df)), config=dict(), main=dict(), ablation_mode=dict(), ablation_gcn=dict(), extension=dict(),
-				tune=dict(), epochs=list())
+				tune=dict(), epochs=list(), paired=dict())
 	for ds in DATASETS:
 		data['config'][ds] = dict()
 		batch, tau, alpha = rx.main_config(ds, DEFAULT_ARGS)
 		data['config'][ds]['LightCCF'] = dict(batch_size=batch, tau=tau, alpha=alpha)
 		for model in BASELINES:
 			if model == 'SimGCL':
-				data['config'][ds][model] = dict(zip(('batch_size', 'n_layers', 'cl_weight'), rx.SIMGCL_MAIN[ds]))
+				# the configuration that ran; before the first finished run the planned one
+				f = selection(df, ds, model)
+				tags = list(f['tag'].unique()) if len(f) else simgcl_tags(ds)
+				members_ = [(batch, layers, cl_weight, lr) for batch, layers, cl_weight, lr in
+							rx.TUNE['simgcl'] + rx.TUNE['simgcl_ml1m'] + [rx.SIMGCL_MAIN[ds]] if rx.simgcl_tag(batch, layers, cl_weight, lr) == tags[0]]
+				batch, layers, cl_weight, lr = members_[0] if members_ else rx.SIMGCL_MAIN[ds]
+				data['config'][ds][model] = dict(batch_size=batch, n_layers=layers, cl_weight=cl_weight, lr=lr)
 			elif model == 'LightGCN':
 				data['config'][ds][model] = dict(zip(('batch_size', 'lr'), rx.LGCN_MAIN[ds]))
 			elif model == 'DirectAU':
@@ -264,9 +332,13 @@ def export_report_json(df):
 				data['config'][ds][model] = dict(batch_size=256, lr=1e-3, l2=1e-6)
 		data['main'][ds] = dict()
 		for protocol in ('full', 'samp'):
-			members = [(m, df[selection(df, ds, m)]) for m in BASELINES + ['LightCCF']]
-			data['main'][ds][protocol] = records(table(dict((m, f) for m, f in members if len(f)), protocol))
-		main_runs = df[selection(df, ds, 'LightCCF')]
+			data['main'][ds][protocol] = records(table(dict(main_members(df, ds, protocol)), protocol))
+		data['paired'][ds] = dict()  # paired t-tests of LightCCF against every baseline, test NDCG@20 of the full protocol
+		for model in BASELINES:
+			p, diff = paired_p(selection(df, ds, 'LightCCF'), selection(df, ds, model), 'test_full_NDCG@20')
+			data['paired'][ds][model] = dict(p=None if p is None or np.isnan(p) else round(float(p), 4),
+											 diffs=None if diff is None else [round(float(x), 4) for x in diff])
+		main_runs = selection(df, ds, 'LightCCF')
 		abl = df[df['group'] == 'ablation_mode_' + ds]
 		members = [('BPR only', abl[abl['na_mode'] == 'none']), ('CL-SS', abl[abl['tag'] == 'ss']), ('CL-SS a0.1', abl[abl['tag'] == 'ss_a0.1']),
 				   ('CL-UI', abl[abl['na_mode'] == 'ui']), ('LightCCF', main_runs)]
@@ -295,17 +367,46 @@ def export_report_json(df):
 														 'test_full_NDCG@20']].sort_values('dev_full_NDCG@5', ascending=False).iterrows()]
 	for ds in DATASETS:
 		for model in BASELINES + ['LightCCF']:
-			f = df[selection(df, ds, model)]
+			f = local_cpu(selection(df, ds, model))  # the running times belong together with the efficiency table
 			if len(f):
 				data['epochs'].append(dict(dataset=ds, model=model, seeds=int(len(f)), batch_size=int(f['batch_size'].iloc[0]),
 										   best_epoch=float(f['best_epoch'].median()), n_epochs=float(f['n_epochs'].median()),
 										   train_s_epoch=float(f['train_s_epoch'].median()), wall_s=float(f['wall_s'].median())))
 	path = os.path.join(RESULTS, 'table_efficiency.csv')
 	data['efficiency'] = pd.read_csv(path).to_dict('records') if os.path.exists(path) else None
-	path = os.path.join(RESULTS, 'table_validate.csv')
-	data['validate'] = pd.read_csv(path, index_col=0).to_dict('index') if os.path.exists(path) else None
+	data['validate'] = dict()
+	for ds in DATASETS:
+		t = validate_table(df, ds)
+		if t is not None:
+			data['validate'][ds] = records(t)
+	# the epoch each protocol would select (the best dev NDCG@5 of seed 0 of the main comparison)
+	data['curves'] = dict()
+	for ds in DATASETS:
+		data['curves'][ds] = dict()
+		for model in BASELINES + ['LightCCF']:
+			f = selection(df, ds, model)
+			f = f[f['seed'] == 0] if len(f) else f
+			path = os.path.join(RESULTS, 'histories', f['id'].iloc[0] + '.json') if len(f) else ''
+			if not path or not os.path.exists(path):
+				continue
+			with open(path, encoding='utf-8') as fh:
+				history = json.load(fh)['history']
+			row = dict(n_epochs=len(history['epoch']))
+			for key, name in (('full_NDCG@5', 'full'), ('samp_NDCG@5', 'samp')):
+				values = history['dev'].get(key)
+				if values:
+					row[name] = int(history['epoch'][int(np.argmax(values))])
+			data['curves'][ds][model] = row
+	def plain(value):  # NaN (a missing value) has no json form: write null
+		if isinstance(value, dict):
+			return dict((k, plain(v)) for k, v in value.items())
+		if isinstance(value, (list, tuple)):
+			return [plain(v) for v in value]
+		if isinstance(value, (float, np.floating)) and np.isnan(value):
+			return None
+		return value
 	with open(os.path.join(RESULTS, 'report_data.json'), 'w', encoding='utf-8') as f:
-		json.dump(data, f, ensure_ascii=False, indent=1)
+		json.dump(plain(data), f, ensure_ascii=False, indent=1)
 	print('wrote results/report_data.json')
 
 

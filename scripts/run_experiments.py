@@ -25,8 +25,10 @@ import glob
 import time
 import ctypes
 import argparse
-import threading
+import socket
+import statistics
 import subprocess
+import threading
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -37,6 +39,9 @@ LOCKS = os.path.join(RESULTS, '_locks')  # one lock file per running experiment,
 DATASETS = {'Grocery': 'Grocery_and_Gourmet_Food', 'ML-1M': 'ml-1m'}
 INTERACTIONS = {'Grocery': 121892, 'ML-1M': 988129}  # training records, used by the cost estimate
 SEEDS = [0, 1, 2]
+# The layer ablation on ML-1M propagates a graph of one million interactions at every step: a run with three layers
+# takes about five hours on one core, so these configurations are run with one seed.
+DEFAULT_SEEDS = {'ablation_gcn_ML-1M': [0]}
 # gpu='' forces CPU; num_workers=0 avoids re-spawning DataLoader processes on Windows at every epoch
 COMMON = ['--path', '../data', '--gpu', '', '--num_workers', '0', '--save_final_results', '0', '--topk', '5,10,20']
 # The upstream models use BaseRunner by default, FullRankRunner is selected from the command line
@@ -50,6 +55,8 @@ BASELINES = {
 	'SimGCL': ['--emb_size', '64', '--n_layers', '3', '--eps', '0.1', '--tau', '0.2', '--cl_weight', '0.5'],
 }
 DEFAULT_LR = 1e-3
+RUN_INFO = dict(host=socket.gethostname(), device='cpu')  # written into every result row, see main()
+START_DELAY = 0.0  # seconds between the starts of the runs, see --start-delay
 # Max epochs of the baselines. The non-graph baselines use the default batch size of the framework (256).
 # Every step of a graph model propagates the whole graph, which costs about 0.12 s per step on the CPU whatever the
 # batch size, so the graph models use large batches; their settings below were selected in the 'tune_*' groups
@@ -57,7 +64,7 @@ DEFAULT_LR = 1e-3
 BASE_EPOCH = {'BPRMF': 500, 'BUIR': 500, 'DirectAU': 500, 'LightGCN': 400, 'SimGCL': 200}
 LGCN_MAIN = {'Grocery': (2048, 1e-3), 'ML-1M': (8192, 1e-2)}  # batch size, learning rate
 DIRECTAU_MAIN = {'Grocery': (256, 0.3), 'ML-1M': (512, 1.0)}  # batch size, gamma
-SIMGCL_MAIN = {'Grocery': (2048, 2, 0.5, 1e-3), 'ML-1M': (2048, 2, 0.5, 1e-3)}  # batch size, layers, cl_weight, learning rate
+SIMGCL_MAIN = {'Grocery': (2048, 2, 0.5, 1e-3), 'ML-1M': (8192, 2, 0.5, 4e-3)}  # batch size, layers, cl_weight, learning rate
 # Selection rule for every model: the configuration with the best dev NDCG@5 of the single-seed 'tune' runs; configurations
 # within 0.001 of it are treated as ties (the seed-to-seed spread of the dev metric is of this order) and the cheaper one is taken.
 # (batch size, tau, alpha) of LightCCF on each dataset, overwritten by --lightccf
@@ -77,12 +84,16 @@ TUNE = {
 	# batch size, learning rate of LightGCN with its large batches
 	'lgcn': [(16384, 1e-3), (16384, 3e-3), (16384, 1e-2), (16384, 3e-2), (8192, 1e-2)],
 	# batch size, gamma of DirectAU (the uniformity term is estimated from the pairs of a batch;
-	# the DirectAU paper uses 2048 with gamma 1 on ML-1M and gamma 0.3 on sparse data)
-	'directau': [(256, 0.3), (512, 0.3), (2048, 0.3), (512, 1.0), (2048, 1.0)],
+	# the DirectAU paper uses 2048 with gamma 1 on ML-1M and gamma 0.3 on sparse data). With batch 2048 one epoch takes
+	# 233 s on the CPU, so the pair (2048, 1) was not completed: at epoch 49 its dev NDCG@5 was below the selected pair.
+	'directau': [(256, 0.3), (512, 0.3), (2048, 0.3), (512, 1.0)],
 	# batch size, layers, cl_weight, learning rate of SimGCL (SELFRec ships three layers with lambda 0.5 and lr 1e-3).
 	# The contrastive term is scaled by 1 / tau = 5, so a smaller learning rate is tried as well
-	'simgcl': [(2048, 2, 0.5, 1e-3), (2048, 3, 0.5, 1e-3), (2048, 3, 0.2, 1e-3), (2048, 3, 1.0, 1e-3),
-			   (2048, 3, 0.5, 3e-4), (2048, 3, 0.5, 1e-4)],
+		'simgcl': [(2048, 2, 0.5, 1e-3), (2048, 3, 0.5, 1e-3), (2048, 3, 0.2, 1e-3), (2048, 3, 1.0, 1e-3),
+				   (2048, 3, 0.5, 3e-4), (2048, 3, 0.5, 1e-4)],
+		# SimGCL on ML-1M: one propagation of this graph costs about 1 s on the CPU, so the time of a run is decided by the
+		# number of steps; batch 8192 keeps an epoch near 3 min. The learning rate is compared at this batch size.
+		'simgcl_ml1m': [(8192, 2, 0.5, lr) for lr in (1e-3, 4e-3, 1e-2)],
 }
 EXTENSIONS = [('sym', ['--sym', '1']), ('fnmask', ['--fn_mask', '1']), ('npos2', ['--n_pos', '2']),
 			  ('npos4', ['--n_pos', '4']), ('all', ['--sym', '1', '--fn_mask', '1', '--n_pos', '2'])]
@@ -120,9 +131,12 @@ class CpuPool(object):
 
 
 def pin_to_cpu(process, cpu):
-	""" Windows: restrict the process to one logical CPU, so that it is not moved between P-cores and E-cores """
+	""" restrict the process to one logical CPU, so that it is not moved between P-cores and E-cores and the runs
+		keep out of each other's caches (Windows: affinity mask, Linux: sched_setaffinity, elsewhere nothing) """
 	if os.name == 'nt':
 		ctypes.windll.kernel32.SetProcessAffinityMask(int(process._handle), 1 << cpu)
+	elif hasattr(os, 'sched_setaffinity'):
+		os.sched_setaffinity(process.pid, {cpu})
 
 
 def prevent_sleep():
@@ -189,6 +203,9 @@ def build_groups(args):
 		for key, seeds in args.seeds.items():  # e.g. --seeds ablation_gcn=0 extension=0,1
 			if key in group:
 				return seeds
+		for key, seeds in DEFAULT_SEEDS.items():
+			if key in group:
+				return seeds
 		return SEEDS
 
 	# ---- validation of the pipeline: the framework's own protocol (model selection by the sampled dev metric) ----
@@ -208,10 +225,21 @@ def build_groups(args):
 	for batch, layers, cl_weight, lr in TUNE['simgcl']:  # tuned on Grocery only: on ML-1M one propagation costs 0.1 s
 		tag = 'b%d_l%d_c%s' % (batch, layers, number(cl_weight)) + ('' if lr == DEFAULT_LR else '_lr%s' % number(lr))
 		add('tune_simgcl_Grocery', 'Grocery', 'SimGCL', tag, baseline('SimGCL', batch, 200, layers=layers, cl_weight=cl_weight, lr=lr), [0])
+	for batch, layers, cl_weight, lr in TUNE['simgcl_ml1m']:
+		tag = 'b%d_l%d_c%s' % (batch, layers, number(cl_weight)) + ('' if lr == DEFAULT_LR else '_lr%s' % number(lr))
+		# 40 epochs are enough to rank the learning rates (about 80 minutes a probe on the CPU); the early stop still applies
+		add('tune_simgcl_ML-1M', 'ML-1M', 'SimGCL', tag, baseline('SimGCL', batch, 40, layers=layers, cl_weight=cl_weight, lr=lr), [0])
 
 	# ---- main comparison: the baselines of the framework ----
 	for ds in DATASETS:
 		for model in ('BPRMF', 'BUIR', 'DirectAU', 'LightGCN', 'SimGCL'):
+			if model == 'SimGCL' and ds == 'ML-1M' and 'ML-1M' not in args.simgcl:
+				# the learning rate is taken from the finished probes of tune_simgcl_ML-1M when the run starts,
+				# see resolve_simgcl_ml1m()
+				add('main_base_' + ds, ds, model, 'auto', [], SEEDS)
+				for spec in groups['main_base_' + ds][-len(SEEDS):]:
+					spec.update(after='tune_simgcl_ML-1M', resolve='simgcl_ml1m')
+				continue
 			tag, args_ = main_baseline(ds, model, args)
 			add('main_base_' + ds, ds, model, tag, args_, SEEDS)
 
@@ -219,6 +247,27 @@ def build_groups(args):
 	for ds in DATASETS:
 		batch, tau, alpha = main_config(ds, args)
 		add('main_lightccf', ds, 'LightCCF', 'b%s_t%s_a%s' % (batch, tau, number(alpha)), lightccf(batch, tau, alpha), SEEDS)
+
+	# ---- the framework's own protocol: 99 sampled candidates per validation and test case, and the sampled dev metric
+	# selects the model (the protocol of the ReChorus paper, Table 4). One run reports both protocols. On Grocery the
+	# baselines BPRMF, BUIR, LightGCN and DirectAU were run this way in validate_Grocery.
+	for ds in DATASETS:
+		for model in BASELINES:
+			dependent = model == 'SimGCL' and ds == 'ML-1M' and 'ML-1M' not in args.simgcl
+			if ds == 'Grocery' and model != 'SimGCL':
+				continue
+			tag, args_ = main_baseline(ds, model, args)
+			if dependent:
+				args_ = []
+			elif '--runner' not in args_:
+				args_ = args_ + FULL_RUNNER
+			add('protocol_' + ds, ds, model, (tag if not dependent else 'auto') + '_samp', args_ + ['--main_protocol', 'sampled'], SEEDS)
+			if dependent:
+				for spec in groups['protocol_' + ds][-len(SEEDS):]:
+					spec.update(after='tune_simgcl_ML-1M', resolve='simgcl_ml1m', extra=['--main_protocol', 'sampled'], tag_suffix='_samp')
+		batch, tau, alpha = main_config(ds, args)
+		add('protocol_' + ds, ds, 'LightCCF', 'b%s_t%s_a%s_samp' % (batch, tau, number(alpha)),
+			lightccf(batch, tau, alpha) + ['--main_protocol', 'sampled'], SEEDS)
 
 	# ---- ablation: the contrastive objective (Section 3 of the paper) ----
 	for ds in DATASETS:
@@ -246,12 +295,16 @@ def build_groups(args):
 			add('extension_' + ds, ds, 'LightCCF', tag, lightccf(batch, tau, alpha, extra), seeds_of('extension_' + ds))
 	if args.epoch_cap > 0:  # only for a quick test of the pipeline
 		for spec in [s for specs_ in groups.values() for s in specs_]:
-			spec['args'][spec['args'].index('--epoch') + 1] = str(args.epoch_cap)
+			if '--epoch' in spec['args']:  # the placeholders without arguments take theirs from the tuning runs
+				spec['args'][spec['args'].index('--epoch') + 1] = str(args.epoch_cap)
 	return groups
 
 
 def est_cost(spec):
-	""" rough cost of a run in single-core seconds, only used to start the long runs first """
+	""" rough cost of a run in single-core seconds, only used to start the long runs first and to split the work """
+	if spec.get('resolve') == 'simgcl_ml1m':  # a placeholder, see resolve_simgcl_ml1m(); the default is estimated
+		batch, layers, _, _ = SIMGCL_MAIN['ML-1M']
+		spec = dict(spec, args=['--batch_size', str(batch), '--n_layers', str(layers), '--epoch', str(BASE_EPOCH['SimGCL'])])
 	def arg(key, default=0.0):
 		return float(spec['args'][spec['args'].index(key) + 1]) if key in spec['args'] else default
 	steps = INTERACTIONS[spec['dataset']] / arg('--batch_size', 256)
@@ -287,10 +340,26 @@ def parse_log(text):
 		row['best_epoch'] = int(m.group(1))
 	row['n_epochs'] = len(history['epoch'])
 	# the first epoch includes the lazy initialization of the thread pools and the BLAS kernels
-	row['train_s_epoch'] = sum(history['train_s'][1:]) / max(len(history['train_s']) - 1, 1)
-	row['eval_s_epoch'] = sum(history['eval_s'][1:]) / max(len(history['eval_s']) - 1, 1)
-	row['train_s_total'] = sum(history['train_s'])
+	row['train_s_epoch'] = steady_mean(history['train_s'])
+	row['eval_s_epoch'] = steady_mean(history['eval_s'])
+	row['train_s_total'] = steady_sum(history['train_s'])
 	return row, history
+
+
+def steady_mean(values):
+	""" mean of the per-epoch times without the first epoch (lazy initialization) and without outliers, i.e. epochs that
+		took more than three times the median (the machine was suspended or loaded by something else meanwhile) """
+	if len(values) < 2:
+		return values[0] if values else 0.0
+	steady = [t for t in values[1:] if t <= 3 * statistics.median(values[1:])]
+	return sum(steady) / max(len(steady), 1)
+
+
+def steady_sum(values):
+	""" total of the per-epoch times without the outliers, see steady_mean """
+	if len(values) < 2:
+		return sum(values)
+	return sum(t for t in values if t <= 3 * statistics.median(values[1:]))
 
 
 def load_rows(path):
@@ -316,23 +385,55 @@ def save_rows(path, rows):
 			writer.writerow({k: r.get(k, '') for k in fields})
 
 
-def process_alive(pid):
-	""" Windows: whether the process with this id still runs """
+if os.name == 'nt':
+	_k32 = ctypes.windll.kernel32
+	_k32.OpenProcess.restype = ctypes.c_void_p  # handles are pointer sized
+	_k32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+	_k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+	_k32.GetProcessTimes.argtypes = [ctypes.c_void_p] + [ctypes.POINTER(ctypes.c_ulonglong)] * 4
+	_k32.CloseHandle.argtypes = [ctypes.c_void_p]
+
+
+def _open(pid):
+	""" Windows: handle of the process (0 if there is none) """
 	if os.name != 'nt' or not pid:
-		return False
-	handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+		return 0
+	return _k32.OpenProcess(0x1000, False, pid) or 0  # PROCESS_QUERY_LIMITED_INFORMATION
+
+
+def process_alive(pid):
+	""" whether the process with this id still runs (Windows: exit code, POSIX: signal 0) """
+	if os.name != 'nt':
+		try:
+			os.kill(pid, 0)
+			return True
+		except OSError:
+			return False
+	handle = _open(pid)
 	if not handle:
 		return False
 	code = ctypes.c_ulong()
-	ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
-	ctypes.windll.kernel32.CloseHandle(handle)
+	_k32.GetExitCodeProcess(handle, ctypes.byref(code))
+	_k32.CloseHandle(handle)
 	return code.value == 259  # STILL_ACTIVE
+
+
+def creation_time(pid):
+	""" Windows: start time of the process in Unix seconds (0 if it cannot be opened) """
+	handle = _open(pid)
+	if not handle:
+		return 0.0
+	times = [ctypes.c_ulonglong() for _ in range(4)]
+	ok = _k32.GetProcessTimes(handle, *(ctypes.byref(t) for t in times))
+	_k32.CloseHandle(handle)
+	return times[0].value / 1e7 - 11644473600 if ok else 0.0  # FILETIME -> Unix seconds
 
 
 def claim(run_id, retries=3):
 	""" Several drivers may work on the same job list. The first one that creates the lock file of a run executes it;
 		the others leave the run alone. The lock holds the id of the experiment process (or of the driver before the process
-		starts); a lock whose process no longer exists is stale and is removed. """
+		starts); a lock whose process no longer exists is stale and is removed. After a reboot the id may belong to a new
+		unrelated process, so a process started after the lock was written does not count as the owner either. """
 	os.makedirs(LOCKS, exist_ok=True)
 	path = os.path.join(LOCKS, run_id + '.lock')
 	try:
@@ -353,7 +454,11 @@ def claim(run_id, retries=3):
 	if pid and not process_alive(pid):
 		os.remove(path)  # stale
 	elif pid:
-		return None
+		started = creation_time(pid)
+		if started and started > os.path.getmtime(path) + 2:
+			os.remove(path)  # stale: the id was reused by a process started after the lock
+		else:
+			return None
 	return claim(run_id, retries - 1)
 
 
@@ -366,8 +471,8 @@ def run_one(spec, out_path, pool):
 			text = f.read()
 		if 'Test After Training:' in text:
 			return spec['id'], 'done before'
-	lock = claim(spec['id'])
-	if lock is None:
+	lock_path = claim(spec['id'])  # the lock file of this run; the module-level `lock` guards the csv file
+	if lock_path is None:
 		return spec['id'], 'running in another driver'
 	cmd = [sys.executable, 'main.py', '--model_name', spec['model'], '--dataset', DATASETS[spec['dataset']],
 		   '--random_seed', str(spec['seed']), '--log_file', '../log/%s.txt' % spec['id'],
@@ -380,26 +485,30 @@ def run_one(spec, out_path, pool):
 	try:
 		with open(log, 'wb') as f:
 			process = subprocess.Popen(cmd, cwd=SRC, stdout=f, stderr=subprocess.STDOUT, env=env)
-			with open(lock, 'w') as f:
+			with open(lock_path, 'w') as f:
 				f.write(str(process.pid))
 			pin_to_cpu(process, cpu)
 			code = process.wait()
 	finally:
 		pool.release(cpu)
-		if os.path.exists(lock):
-			os.remove(lock)
+		if os.path.exists(lock_path):
+			os.remove(lock_path)
 	wall = time.time() - start
 	if os.path.exists(model_path):
 		os.remove(model_path)  # checkpoints are not kept
 	with open(log, encoding='utf-8', errors='replace') as f:
 		text = f.read()
 	res, history = parse_log(text)
+	epochs_s = sum(history['train_s']) + sum(history['eval_s'])
+	if epochs_s > 0 and wall > epochs_s + 600:
+		wall = epochs_s  # the machine was suspended while the run was going on
 	status = 'ok' if code == 0 and 'test_full_NDCG@5' in res else 'FAILED'
 	args_ = spec['args']
 	row = dict(id=spec['id'], group=spec['group'], dataset=spec['dataset'], model=spec['model'], tag=spec['tag'],
 			   seed=spec['seed'], status=status, args=' '.join(args_), wall_s=round(wall, 1), cpu=cpu,
 			   batch_size=args_[args_.index('--batch_size') + 1] if '--batch_size' in args_ else '')
 	row.update(res)
+	row.update(RUN_INFO)  # the machine and the device the run used
 	os.makedirs(os.path.join(RESULTS, 'histories'), exist_ok=True)
 	with open(os.path.join(RESULTS, 'histories', spec['id'] + '.json'), 'w', encoding='utf-8') as f:
 		json.dump(dict(spec, history=history), f)
@@ -416,6 +525,70 @@ def run_one(spec, out_path, pool):
 def priority(spec):
 	""" the tuning runs first (they are short and the other configurations depend on them), then the long runs first """
 	return (0 if spec['group'].startswith('tune') else 1, -est_cost(spec))
+
+
+def is_finished(run_id):
+	""" whether the log of a run contains its final result """
+	path = os.path.join(RESULTS, 'raw', run_id + '.log')
+	if not os.path.exists(path):
+		return False
+	with open(path, encoding='utf-8', errors='replace') as f:
+		return 'Test After Training:' in f.read()
+
+
+def unfinished(group):
+	""" ids of the runs of a tuning group whose final result is still missing """
+	if group == 'tune_simgcl_ML-1M':
+		ids = ['tune_simgcl_ML-1M__ML-1M__simgcl__%s__s0' % simgcl_tag(b, l, c, lr) for b, l, c, lr in TUNE['simgcl_ml1m']]
+	else:
+		ids = [s['id'] for s in build_groups(
+			argparse.Namespace(lightccf={}, lgcn={}, directau={}, simgcl={}, seeds={}, epoch_cap=0)).get(group, [])]
+	return [i for i in ids if not is_finished(i)]
+
+
+def load_all_rows():
+	""" every row of the results/runs_*.csv files, by run id """
+	rows = dict()
+	for path in sorted(glob.glob(os.path.join(RESULTS, 'runs_*.csv'))):
+		rows.update(load_rows(path))
+	return rows
+
+
+def simgcl_tag(batch, layers, cl_weight, lr):
+	return 'b%d_l%d_c%s' % (batch, layers, number(cl_weight)) + ('' if lr == DEFAULT_LR else '_lr%s' % number(lr))
+
+
+def resolve_simgcl_ml1m(spec):
+	""" SimGCL on ML-1M with the learning rate of the best finished probe of tune_simgcl_ML-1M (by the dev NDCG@5 of
+		the full protocol; probes within 0.001 of the best count as ties and the smallest learning rate is taken, they
+		are listed in increasing order). Without a finished probe the default of SIMGCL_MAIN is used. """
+	best, rows = None, load_all_rows()
+	for batch, layers, cl_weight, lr in TUNE['simgcl_ml1m']:
+		run_id = 'tune_simgcl_ML-1M__ML-1M__simgcl__%s__s0' % simgcl_tag(batch, layers, cl_weight, lr)
+		row = rows.get(run_id)
+		if row is None or not row.get('dev_full_NDCG@5'):
+			path = os.path.join(RESULTS, 'raw', run_id + '.log')
+			if not is_finished(run_id):
+				continue
+			with open(path, encoding='utf-8', errors='replace') as f:
+				row, _ = parse_log(f.read())
+		if row.get('dev_full_NDCG@5') and (best is None or float(row['dev_full_NDCG@5']) > best[0] + 0.001):
+			best = (float(row['dev_full_NDCG@5']), batch, layers, cl_weight, lr)
+	batch, layers, cl_weight, lr = best[1:] if best else SIMGCL_MAIN['ML-1M']
+	tag = simgcl_tag(batch, layers, cl_weight, lr)
+	print('SimGCL on ML-1M (%s): %s' % (
+		spec['group'], 'learning rate %g, dev NDCG@5 %.4f of the probe' % (lr, best[0]) if best else 'default, no probe finished'),
+		flush=True)
+	spec = dict(spec, id='%s__%s__simgcl__%s%s__s%d' % (
+		spec['group'], spec['dataset'], tag, spec.get('tag_suffix', ''), spec['seed']),
+		tag=tag + spec.get('tag_suffix', ''),
+		args=baseline('SimGCL', batch, BASE_EPOCH['SimGCL'], layers=layers, cl_weight=cl_weight, lr=lr) + spec.get('extra', []))
+	for key in ('after', 'resolve', 'extra', 'tag_suffix'):
+		spec.pop(key, None)
+	return spec
+
+
+RESOLVERS = {'simgcl_ml1m': resolve_simgcl_ml1m}
 
 
 def serve(executor, initial_specs, pool, out_path):
@@ -444,9 +617,18 @@ def serve(executor, initial_specs, pool, out_path):
 			total += len(jobs)
 			print('queued %s: %d new runs' % (os.path.basename(path), len(jobs)), flush=True)
 		while pending and pool.idle() > 0:
-			spec = pending.pop(0)
+			# the first run that does not wait for a tuning group; while the probes run, the runs behind them start
+			spec = next((s for s in pending if not s.get('after') or not unfinished(s['after'])), None)
+			if spec is None:
+				break
+			pending.remove(spec)
+			if spec.get('resolve'):
+				spec = RESOLVERS[spec['resolve']](spec)  # its configuration comes from the tuning runs
+				seen.add(spec['id'])
 			future = executor.submit(run_one, spec, os.path.join(RESULTS, spec.get('out', out_path)), pool)
 			running[future] = spec
+			if START_DELAY:
+				time.sleep(START_DELAY)  # the load rises step by step (a weak power supply dislikes a sudden jump)
 		if not running:
 			if not pending:
 				break
@@ -492,9 +674,11 @@ def main():
 	parser.add_argument('--directau', nargs='*', default=[], help='DirectAU per dataset: ML-1M=512,0.3 (batch, gamma)')
 	parser.add_argument('--simgcl', nargs='*', default=[], help='SimGCL per dataset: Grocery=2048,3,0.5,0.001 (batch, layers, cl_weight, lr)')
 	parser.add_argument('--seeds', nargs='*', default=[], help='Seeds of the groups whose name contains the key: ablation_gcn=0')
-	parser.add_argument('--cpus', default='0,2,4,6,8,10,12,13,14,15',
-						help='Logical CPUs the runs are pinned to, one run per CPU (empty for no pinning)')
-	parser.add_argument('--slots', type=int, default=4, help='Concurrent runs when --cpus is empty')
+	parser.add_argument('--jobs', default='', help='Run the jobs of this json file (scripts/split_work.py) instead of the groups')
+	parser.add_argument('--cpus', default='', help='Logical CPUs the runs are pinned to, one run per CPU (default: all)')
+	parser.add_argument('--slots', type=int, default=0, help='Concurrent runs (default: one per CPU, two with a GPU)')
+	parser.add_argument('--gpu', default='', help='GPU of the runs, e.g. 0 (default: processor)')
+	parser.add_argument('--start-delay', type=float, default=0, help='Seconds between the starts of the runs (e.g. 15)')
 	parser.add_argument('--out', default='runs.csv', help='Output csv file name in results/')
 	parser.add_argument('--enqueue', action='store_true',
 						help='Do not run: write the selected jobs to results/_queue/ for a driver that is already running')
@@ -515,7 +699,23 @@ def main():
 	unknown = [g for g in args.groups if g not in groups]
 	if unknown:
 		raise SystemExit('Unknown groups: %s' % unknown)
-	specs = [s for g in args.groups for s in groups[g]]
+	if args.jobs:
+		with open(args.jobs, encoding='utf-8') as f:
+			specs = json.load(f)
+	else:
+		specs = [s for g in args.groups for s in groups[g]]
+		# jobs handed over with --enqueue to a driver with this output file belong to its list again when it is restarted
+		seen = {s['id'] for s in specs}
+		for path in glob.glob(os.path.join(QUEUE_DONE, '*_%s.json' % os.path.splitext(args.out)[0])):
+			with open(path, encoding='utf-8') as f:
+				for s in json.load(f)['specs']:
+					if s['id'] not in seen:
+						specs.append(s)
+						seen.add(s['id'])
+	if args.epoch_cap > 0 and args.jobs:  # only for a quick test of the pipeline (the groups handle it in build_groups)
+		for spec in specs:
+			if '--epoch' in spec['args']:
+				spec['args'][spec['args'].index('--epoch') + 1] = str(args.epoch_cap)
 	if args.only:
 		specs = [s for s in specs if any(x in s['id'] for x in args.only)]
 	if args.exclude:
@@ -527,10 +727,18 @@ def main():
 			json.dump(dict(out=args.out, groups=args.groups, specs=specs), f, indent=1)
 		print('%d runs written to %s' % (len(specs), path))
 		return
-	cpus = [int(c) for c in args.cpus.split(',') if c != '']
-	pool = CpuPool(cpus) if cpus else CpuPool(range(args.slots))
-	print('%d runs on %d CPUs (%s), estimated %.0f core-hours, output: %s' % (
-		len(specs), len(pool.free), args.cpus or 'not pinned', sum(est_cost(s) for s in specs) / 3600, args.out), flush=True)
+	if args.cpus:
+		cpus = [int(c) for c in args.cpus.split(',') if c != '']
+	else:  # every logical CPU the process may use
+		cpus = sorted(os.sched_getaffinity(0)) if hasattr(os, 'sched_setaffinity') else list(range(os.cpu_count()))
+	slots = args.slots or (2 if args.gpu else len(cpus))  # several small runs share one GPU well
+	pool = CpuPool(cpus[:slots])
+	START_DELAY = args.start_delay
+	COMMON[COMMON.index('--gpu') + 1] = args.gpu
+	RUN_INFO.update(device='cuda:%s' % args.gpu if args.gpu else 'cpu')
+	print('%d runs, %d at a time (%s%s), estimated %.0f core-hours, output: %s' % (
+		len(specs), len(pool.free), args.cpus or 'all CPUs', ', GPU ' + args.gpu if args.gpu else '',
+		sum(est_cost(s) for s in specs) / 3600, args.out), flush=True)
 	prevent_sleep()
 	with ThreadPoolExecutor(max(len(pool.free), 1)) as executor:
 		serve(executor, specs, pool, args.out)

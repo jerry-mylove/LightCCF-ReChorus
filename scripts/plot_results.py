@@ -119,7 +119,7 @@ def fig_method():
 
 # ============================================================================= figure 2: main comparison
 def fig_main(df):
-	t = {ds: cr.table({m: df[cr.selection(df, ds, m)] for m in MODEL_ORDER if len(df[cr.selection(df, ds, m)])}, 'full')
+	t = {ds: cr.table({m: cr.selection(df, ds, m) for m in MODEL_ORDER if len(cr.selection(df, ds, m))}, 'full')
 		 for ds in cr.DATASETS}
 	order = [m for m in MODEL_ORDER if all(m in t[ds].index for ds in cr.DATASETS)]
 	fig, axes = plt.subplots(2, 2, figsize=(8.4, 4.9))
@@ -149,13 +149,15 @@ def fig_main(df):
 
 # ============================================================================= figure 3: evaluation protocols
 def fig_protocol(df):
+	""" the framework's own protocol (99 sampled candidates, the sampled dev metric selects the model: validate_<ds> and
+		protocol_<ds>) against the full ranking of the main comparison, both on the test set """
 	fig, axes = plt.subplots(1, len(cr.DATASETS), figsize=(7.6, 2.9))
 	axes = np.atleast_1d(axes)
 	hatches = {'full': '', 'samp': '////'}
 	for ax, ds in zip(axes, cr.DATASETS):
-		full = cr.table({m: df[cr.selection(df, ds, m)] for m in MODEL_ORDER if len(df[cr.selection(df, ds, m)])}, 'full')
-		samp = cr.table({m: df[cr.selection(df, ds, m)] for m in MODEL_ORDER if len(df[cr.selection(df, ds, m)])}, 'samp')
-		mods = [m for m in MODEL_ORDER if m in full.index]
+		full = cr.table({m: cr.selection(df, ds, m) for m in MODEL_ORDER if len(cr.selection(df, ds, m))}, 'full')
+		samp = cr.table({m: cr.protocol_selection(df, ds, m) for m in MODEL_ORDER if len(cr.protocol_selection(df, ds, m))}, 'samp')
+		mods = [m for m in MODEL_ORDER if m in full.index and m in samp.index]
 		x = np.arange(len(mods))
 		for i, (protocol, t) in enumerate((('full', full), ('samp', samp))):
 			vals = np.array([t.loc[m, 'NDCG@20'] for m in mods])
@@ -269,12 +271,12 @@ def fig_ablation(df):
 	fig, axes = plt.subplots(2, 2, figsize=(8.6, 5.3))
 	bar_colors = ['#8c8c8c', '#b0b0b0', '#d0d0d0', '#4c78a8', '#d62728']
 	for r, ds in enumerate(cr.DATASETS):
-		main_runs = df[cr.selection(df, ds, 'LightCCF')]
+		main_runs = cr.selection(df, ds, 'LightCCF')
 		ax = axes[r, 0]
 		if len(main_runs):
 			# the contrastive variants use the weight selected for the NA loss on this dataset, and CL-SS also a smaller one
-			names = [('BPR only', '仅 BPR', 'none'), ('CL-SS', 'CL-SS（α=%g）' % cr.rx.main_config(ds, DEFAULT_ARGS)[2], 'ss'),
-					 ('CL-SS a0.1', 'CL-SS（α=0.1）', 'ss_a0.1'), ('CL-UI', 'CL-UI', 'ui')]
+			names = [('BPR only', '仅 BPR', 'none'), ('CL-SS', 'CL-SS α=%g' % cr.rx.main_config(ds, DEFAULT_ARGS)[2], 'ss'),
+					 ('CL-SS a0.1', 'CL-SS α=0.1', 'ss_a0.1'), ('CL-UI', 'CL-UI', 'ui')]
 			abl = df[df['group'] == 'ablation_mode_' + ds]
 			members = [(label, abl[abl['tag'] == tag]) for _, label, tag in names] + [('LightCCF（NA）', main_runs)]
 			members = [(k, f) for k, f in members if len(f)]
@@ -299,10 +301,17 @@ def fig_ablation(df):
 			t = cr.table({k: g[(g['gcn'] == k) & (g['batch_size'] == batch)] for k in layers}, 'full')
 			means = [t.loc[k, 'NDCG@20'] for k in layers]
 			stds = [t.loc[k, 'NDCG@20_std'] for k in layers]
-			ax.errorbar(layers, means, yerr=stds, marker='o', lw=1.4, capsize=3, color='#d62728')
-			for k, v in zip(layers, means):
+			xs = list(layers)
+			if 0 not in layers and len(main_runs) and int(main_runs['batch_size'].mode().iloc[0]) == batch:
+				# the 0-layer encoder is the main configuration itself; show it as the reference point
+				tm = cr.table({0: main_runs}, 'full')
+				xs = [0] + xs
+				means = [tm.loc[0, 'NDCG@20']] + means
+				stds = [tm.loc[0, 'NDCG@20_std']] + stds
+			ax.errorbar(xs, means, yerr=stds, marker='o', lw=1.4, capsize=3, color='#d62728')
+			for k, v in zip(xs, means):
 				ax.text(k, v * 1.05 + 0.001, '%.4f' % v, ha='center', fontsize=7.4)
-			ax.set_xticks(layers)
+			ax.set_xticks(xs)
 			ax.set_xlabel('LightGCN 编码器的层数')
 			ax.set_ylabel('测试 NDCG@20（全量排序）')
 			ax.set_ylim(0, max(means) * 1.25)
@@ -315,7 +324,7 @@ def fig_ablation(df):
 
 # ============================================================================= figure 7: extensions
 def fig_extension(df):
-	parts = [(ds, df[cr.selection(df, ds, 'LightCCF')], df[df['group'] == 'extension_' + ds]) for ds in cr.DATASETS]
+	parts = [(ds, cr.selection(df, ds, 'LightCCF'), df[df['group'] == 'extension_' + ds]) for ds in cr.DATASETS]
 	parts = [(ds, m, e) for ds, m, e in parts if len(m)]
 	if not parts:
 		print('skipped fig7_extension: no extension runs')
@@ -366,7 +375,7 @@ def fig_efficiency():
 				   hatch='' if i == 0 else '////', edgecolor='white', lw=0.6)
 			for xi, v in zip(x + (i - 0.5) * 0.36, vals):
 				if not np.isnan(v):
-					ax.text(xi, v * 1.08, '%.2g' % v, ha='center', fontsize=6.8)
+					ax.text(xi, v * 1.08, ('%.0f' % v if v >= 10 else '%.2g' % v), ha='center', fontsize=6.8)
 		if log:
 			ax.set_yscale('log')
 		ax.set_xticks(x)

@@ -49,8 +49,15 @@ def main_specs(config, datasets, models, epochs):
 			continue
 		if spec['dataset'] not in datasets or spec['model'] not in models:
 			continue
+		if spec.get('resolve'):  # SimGCL on ML-1M: the learning rate comes from the finished tuning probes
+			spec = rx.RESOLVERS[spec['resolve']](dict(spec))
+			for key in ('after', 'resolve'):
+				spec.pop(key, None)
 		spec = dict(spec, args=list(spec['args']))
-		spec['args'][spec['args'].index('--epoch') + 1] = str(epochs)
+		if '--epoch' in spec['args']:
+			spec['args'][spec['args'].index('--epoch') + 1] = str(epochs)
+		else:
+			spec['args'] += ['--epoch', str(epochs)]
 		specs.append(spec)
 	order = list(rx.DATASETS)
 	return sorted(specs, key=lambda s: (order.index(s['dataset']), MODELS.index(s['model'])))

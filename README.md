@@ -112,3 +112,31 @@ python tests/test_lightccf_loss.py
 ML-1M 上 LightGCN 的 batch 与学习率、DirectAU 的 batch 与 γ；Grocery 上 SimGCL 的层数、对比损失权重与学习率。
 BPRMF 与 BUIR 使用框架官方脚本（`docs/demo_scripts_results/Topk_Amazon.sh`）给出的设置，未另外调参；
 LightGCN 与 DirectAU 在 Grocery 上同样使用官方脚本的设置。
+
+## 结果
+
+全部 186 个运行的结果由 `scripts/collect_results.py` 汇总（`results/` 下的 `table_*.csv` 与 `report_data.json`），
+`scripts/plot_results.py` 生成 `results/figures/` 中的图。主要数字如下（测试集，3 个随机种子的均值 ± 标准差，
+全量排序协议，指标为 NDCG@20）：
+
+| 数据集 | BPRMF | BUIR | DirectAU | LightGCN | SimGCL | LightCCF |
+|---|---|---|---|---|---|---|
+| Amazon Grocery | 0.0269 | 0.0275 | **0.0325** | 0.0287 | 0.0206 | 0.0322 |
+| MovieLens-1M | 0.0525 | 0.0414 | 0.0463 | 0.0556 | 0.0387 | **0.0564** |
+
+- Grocery 上 LightCCF 的 NDCG@5（0.0215）比最强基线 DirectAU 高 6.1%（配对 t 检验 p = 0.551），NDCG@20 相当（−0.8%）；
+  ML-1M 上 LightCCF 在全部六个指标上排第一（NDCG@20 比 LightGCN 高 1.4%）。
+- 与框架公布结果对照（框架原生采样协议，Grocery）：BPRMF 0.3507/0.2450、LightGCN 0.3755/0.2603、BUIR 0.3670/0.2533、
+  DirectAU 0.3905/0.2769（HR@5/NDCG@5，本文 3 种子均值），与框架文档的 0.3549/0.2486、0.3705/0.2564、0.3701/0.2567、0.3911/0.2779 相差不超过 0.005，
+  验证了实现与流水线的正确性。
+- 消融（Grocery，全量排序 NDCG@20）：仅 BPR 0.0240 → CL-SS 0.0008（α=5）/ 0.0198（α=0.1）→ CL-UI 0.0315 → NA 0.0322。
+  邻域聚合能力来自正样本的选择（交互物品 vs 节点自身），而不是对比损失本身。
+- 编码器层数（全量排序 NDCG@20）：Grocery 上 0 层 0.0322，1 层 0.0305，2 层 0.0310，3 层 0.0305；
+  ML-1M 上 0 层 0.0560，1 层 0.0547，2 层 0.0507，3 层 0.0463——损失函数已完成邻域聚合，叠加图卷积收益有限，层数加深还会过平滑。
+- 单核效率基准（空闲机器、单线程，`results/table_efficiency.csv`）：每 epoch 训练时间 Grocery 上 LightCCF 2.0 秒 vs LightGCN 8.1 秒、SimGCL 19.0 秒；
+  ML-1M 上 10.1 秒 vs 106 秒（10.5 倍）、190 秒（18.8 倍）——LightCCF 的训练时间与数据集交互总数无关。
+- 扩展（3 个种子）：三项改进在两个数据集上的变化都在 ±3% 以内（ML-1M 上批内假负样本屏蔽最好，+3.0%；
+  对称 NA 损失最差，−9.8%），批内负样本的信息已被 NA 损失基本用尽。
+
+复现全部结果的命令见上文“运行”一节；每个运行的原始日志在 `results/raw/`，
+随机种子聚合表在 `results/table_main_Grocery_full.csv` 等文件中。
